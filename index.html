@@ -2663,6 +2663,7 @@ function makeANMLayer(layerIds) {
   const Lyr = L.Layer.extend({
     onAdd: function(map) {
       this._map = map;
+      (window.__ANM_LAYERS = window.__ANM_LAYERS || []).indexOf(this) < 0 && window.__ANM_LAYERS.push(this);
       this._img = L.DomUtil.create('img', 'leaflet-image-layer');
       this._img.style.position = 'absolute';
       this._img.style.opacity = '0.75';
@@ -2681,9 +2682,11 @@ function makeANMLayer(layerIds) {
       const size = map.getSize();
       const sw = bounds.getSouthWest(), ne = bounds.getNorthEast();
       const bbox = `${sw.lng},${sw.lat},${ne.lng},${ne.lat}`;
+      // filtro por empresa (módulo 🏢 Empresas ANM): el servidor de la ANM devuelve solo esos títulos/solicitudes, con su simbología oficial
+      const defs = (window.ANM_FILTER && window.ANM_FILTER.layerDefs) ? '&layerDefs=' + encodeURIComponent(JSON.stringify(window.ANM_FILTER.layerDefs)) : '';
       const url = 'https://geo.anm.gov.co/webgis/rest/services/ANM/ServiciosANM/MapServer/export' +
         `?bbox=${bbox}&bboxSR=4326&imageSR=4326&size=${size.x},${size.y}` +
-        `&layers=show:${layerIds}&transparent=true&format=png32&f=image`;
+        `&layers=show:${layerIds}&transparent=true&format=png32&f=image` + defs;
       this._img.src = url;
       const nw = map.latLngToLayerPoint(bounds.getNorthWest());
       this._img.style.left = nw.x + 'px';
@@ -10296,6 +10299,326 @@ window.__FAC_TPL="UEsDBBQABgAIAAAAIQA6/Gj8zQEAAJcIAAATAAgCW0NvbnRlbnRfVHlwZXNdLn
   }
   var tries = 0; (function tryAdd(){ if (addButton()) return; if (++tries < 40) return setTimeout(tryAdd, 250);
     var b = el('button', '', '🎖 Proyección'); b.id = 'pjTopBtn'; b.style.cssText = 'position:fixed;right:14px;bottom:14px;z-index:5000;background:#5e7759;color:#fff;border:0;border-radius:8px;padding:8px 12px;font-weight:600;cursor:pointer'; b.onclick = openUI; document.body.appendChild(b); })();
+})();
+
+</script>
+<script>
+/* ===== 🏢 FILTRO ANM — títulos y solicitudes mineras filtrados por varios criterios =====
+   Todo se consulta en vivo al servicio oficial de la ANM (geo.anm.gov.co).
+   Criterios (se combinan entre sí; dentro de un mismo criterio, cualquiera de los valores):
+     1 Tipo de expediente · 2 Empresa / persona / NIT · 3 Ubicación (Colombia, jurisdicción BR11, vista actual, departamentos, municipios)
+     4 Modalidad · 5 Etapa y estado · 6 Mineral · 7 Fechas (radicación / inscripción, vencimiento) · 8 Área (ha) · 9 PTO-PTI e instrumento ambiental
+   La capa "Títulos y Solicitudes" se filtra en el servidor de la ANM (simbología oficial) y en los 4 mapas se resaltan los polígonos. */
+(function(){
+  'use strict';
+  if (window.__anmEmpLoaded) return; window.__anmEmpLoaded = true;
+  var BASE = 'https://geo.anm.gov.co/webgis/rest/services/ANM/ServiciosANM/MapServer/';
+  // capas del servicio y sus campos (verificados en el servicio de la ANM)
+  var LY = [
+    { id:4, key:'tit', name:'Título vigente', color:'#ff2d55', nom:'NOMBRE_DE_TITULAR', cod:'CODIGO_EXPEDIENTE', fecha:'FECHA_DE_INSCRIPCION', has:{ MODALIDAD:1, ETAPA:1, ESTADO:1, AREA_HA:1, FECHA_TERMINACION:1, PTO_PTI:1, INSTRUMENTO_AMBIENTAL:1 } },
+    { id:2, key:'sol', name:'Solicitud vigente', color:'#ffb000', nom:'NOMBRE_SOLICITANTE', cod:'CODIGO_EXPEDIENTE', fecha:'FECHA_DE_SOLICITUD', has:{ MODALIDAD:1, ESTADO:1, AREA_HA:1, FECHA_TERMINACION:1 } },
+    { id:3, key:'sub', name:'Subcontrato', color:'#b26bff', nom:'NOMBRE_DE_TITULAR', cod:'CODIGO_EXPEDIENTE', fecha:'FECHA_DE_INSCRIPCION', has:{ ESTADO:1, AREA_HA:1, FECHA_TERMINACION:1 } },
+    { id:1, key:'are', name:'Solicitud área de reserva especial', color:'#00c2ff', nom:'BENEFICIARIOS', cod:'SPECIAL_RESERVE_AREA_ID', fecha:'FECHA_DE_SOLICITUD', has:{} }
+  ];
+  var MODALIDADES = ['CONTRATO DE CONCESIÓN (L 685)','CONTRATO DE CONCESIÓN (D 2655)','CONTRATO DE CONCESIÓN (D 1275)','CONTRATO DE CONCESIÓN DIFERENCIAL','CONTRATO DE CONCESIÓN MINERA ESPECIAL - COMUNIDADES NEGRA','CONTRATO ESPECIAL DE CONCESIÓN','CONTRATO EN VIRTUD DE APORTE','CONTRATO DE EXPLORACIÓN Y EXPLOTACIÓN MINERA','AUTORIZACIÓN TEMPORAL','RECONOCIMIENTO PROPIEDAD PRIVADA','PERMISO','LICENCIA DE EXPLORACIÓN','LICENCIA DE EXPLOTACIÓN','LICENCIA ESPECIAL PARA COMUNIDAD','LICENCIA ESPECIAL MATERIAL DE CONSTRUCCIÓN','REGISTRO MINERO DE CANTERAS','SOLICITUD DE LEGALIZACIÓN','ÁREA DE RESERVA ESPECIAL','ÁREA DE RESERVA ESPECIAL DECLARADA','SUBCONTRATO'];
+  var ETAPAS = ['Exploración','Construcción y montaje','Explotación','Evaluación técnica anticipada'];
+  var EST_TIT = ['Activo','Suspendido','Terminado','Titulo terminado-en proceso de liquidacion'];
+  var EST_SOL = ['Solicitud en evaluación','Solicitud en evaluación con prerrogativa de explotación','Solicitud en evaluación sin prerrogativa de explotación','Solicitud Suspendida','Solicitud suspendida con prerrogativa de explotación','Solicitud archivada','Radicación documentos','Declarada'];
+  var MINERALES = [['Oro',["%DE ORO%","%ORO Y SUS%"]],['Plata',['%PLATA%']],['Platino',['%PLATINO%']],['Cobre',['%COBRE%']],['Carbón',['%CARB_N%']],['Materiales de construcción',['%ARENA%','%GRAVA%','%RECEBO%','%CONSTRUC%','%ROCA%']],['Arcillas',['%ARCILLA%']],['Calizas',['%CALIZ%']],['Esmeraldas',['%ESMERALD%']],['Níquel',['%N_QUEL%']],['Hierro',['%HIERRO%']],['Coltán / tantalio',['%COLTAN%','%TANTAL%','%COLUMB%']]];
+
+  function $(id){ return document.getElementById(id); }
+  function el(t, c, h){ var e = document.createElement(t); if (c) e.className = c; if (h != null) e.innerHTML = h; return e; }
+  function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, function(c){ return { '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;' }[c]; }); }
+  function sq(s){ return String(s).replace(/'/g, "''"); }
+  function up(s){ return String(s || '').toUpperCase().replace(/\s+/g, ' ').trim(); }
+  function upRaw(s){ return String(s || '').toUpperCase().trim(); }
+  function noAcc(s){ return String(s).normalize('NFD').replace(/[̀-ͯ]/g, ''); }
+  function two(n){ return String(n).padStart(2, '0'); }
+  function isoD(d){ return d.getFullYear() + '-' + two(d.getMonth() + 1) + '-' + two(d.getDate()); }
+  function mapsAll(){ try { return allMaps.slice(); } catch(e){ return []; } }
+  function getJSON(url, ms){ return Promise.race([ fetch(url).then(function(r){ if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }), new Promise(function(_, rej){ setTimeout(function(){ rej(new Error('La ANM no respondió a tiempo')); }, ms || 30000); }) ]); }
+  function q(layer, params){ var p = Object.assign({ f:'json' }, params), qs = Object.keys(p).map(function(k){ return k + '=' + encodeURIComponent(p[k]); }).join('&');
+    if (qs.length < 1800) return getJSON(BASE + layer + '/query?' + qs);
+    return Promise.race([ fetch(BASE + layer + '/query', { method:'POST', headers:{ 'Content-Type':'application/x-www-form-urlencoded' }, body:qs }).then(function(r){ if (!r.ok) throw new Error('HTTP ' + r.status); return r.json(); }), new Promise(function(_, rej){ setTimeout(function(){ rej(new Error('La ANM no respondió a tiempo')); }, 30000); }) ]); }
+
+  // ---------- estado del filtro ----------
+  function blank(){ return { tipos:{ tit:1, sol:1, sub:1, are:1 }, sel:[], zona:'todo', deps:[], muns:[], mod:[], etapa:[], estTit:[], estSol:[], min:[], minTxt:'', fDesde:'', fHasta:'', vence:'', haMin:'', haMax:'', pto:'', amb:'' }; }
+  var F = blank();
+  function active(){ return !!(F.sel.length || F.zona !== 'todo' || F.deps.length || F.muns.length || F.mod.length || F.etapa.length || F.estTit.length || F.estSol.length || F.min.length || F.minTxt.trim() || F.fDesde || F.fHasta || F.vence || F.haMin !== '' || F.haMax !== '' || F.pto || F.amb || ['tit','sol','sub','are'].some(function(k){ return !F.tipos[k]; })); }
+  function nActive(){ var n = 0; if (F.sel.length) n++; if (F.zona !== 'todo' || F.deps.length || F.muns.length) n++; if (F.mod.length) n++; if (F.etapa.length || F.estTit.length || F.estSol.length) n++; if (F.min.length || F.minTxt.trim()) n++; if (F.fDesde || F.fHasta || F.vence) n++; if (F.haMin !== '' || F.haMax !== '') n++; if (F.pto || F.amb) n++; if (['tit','sol','sub','are'].some(function(k){ return !F.tipos[k]; })) n++; return n; }
+
+  // ---------- SQL ----------
+  // valor exacto dentro de una lista "A, B, C" (titulares, municipios, departamentos)
+  function tok(f, n){ var N = sq(n), U = 'UPPER(' + f + ')'; return '(' + [U + " = '" + N + "'", U + " LIKE '" + N + ",%'", U + " LIKE '%, " + N + "'", U + " LIKE '%," + N + "'", U + " LIKE '%, " + N + ",%'", U + " LIKE '%," + N + ",%'"].join(' OR ') + ')'; }
+  function tokAcc(f, n){ var a = upRaw(n), b = noAcc(a); return a === b ? tok(f, a) : '(' + tok(f, a) + ' OR ' + tok(f, b) + ')'; }
+  // patrón LIKE insensible a tildes: cada vocal acentuada/Ñ se vuelve comodín '_' (NECHÍ → NECH_)
+  function likeAny(f, n){ return 'UPPER(' + f + ") LIKE '%" + accW(n) + "%'"; }
+  function accW(n){ var u = upRaw(n); return sq(u.replace(/[ÁÉÍÓÚÜÑAEIOU]/g, '_')); }
+  function or(a){ a = a.filter(Boolean); return a.length ? (a.length === 1 ? a[0] : '(' + a.join(' OR ') + ')') : ''; }
+  function inList(f, vals){ return or(vals.map(function(v){ return f + " = '" + sq(v) + "'"; })); }
+  function D(iso){ return "DATE '" + iso + "'"; }
+  function br11Muns(){ var R = window.PJ_REGION, seen = {}, out = []; if (!R) return out; (R.features || []).forEach(function(f){ var k = up(f.mun) + '|' + up(f.dep); if (f.mun && !seen[k]){ seen[k] = 1; out.push({ m:up(f.mun), d:up(f.dep) }); } }); return out; }
+  // devuelve null si la capa no puede cumplir el filtro (se oculta), o la cláusula WHERE
+  function whereFor(ly){
+    if (!F.tipos[ly.key]) return null;
+    var c = [], has = ly.has;
+    if (F.sel.length) c.push(or(F.sel.map(function(s){ return s.kind === 'nit' ? "NUMERO_IDENTIFICACION LIKE '%" + sq(s.v.replace(/\D/g, '')) + "%'" : s.kind === 'contiene' ? 'UPPER(' + ly.nom + ") LIKE '%" + sq(s.v) + "%'" : tok(ly.nom, s.v); })));
+    // municipios agrupados por departamento: (DEP LIKE '%ANTIOQUIA%' AND (MUN LIKE '%EL BAGRE%' OR …)) → consulta corta
+    function munClause(list){ var g = {}; list.forEach(function(x){ (g[x.d || ''] = g[x.d || ''] || []).push(x.m); }); return or(Object.keys(g).map(function(d){ var m = or(g[d].map(function(n){ return likeAny('MUNICIPIOS', n); })); return d ? '(' + likeAny('DEPARTAMENTOS', d) + ' AND ' + m + ')' : m; })); }
+    if (F.zona === 'br11'){ var bm = br11Muns(); if (bm.length) c.push(munClause(bm)); }
+    if (F.muns.length) c.push(munClause(F.muns));
+    if (F.deps.length) c.push(or(F.deps.map(function(d){ return likeAny('DEPARTAMENTOS', d); })));
+    if (F.mod.length){ if (!has.MODALIDAD){ if (ly.key === 'sub' && F.mod.indexOf('SUBCONTRATO') >= 0) {} else if (ly.key === 'are' && F.mod.some(function(m){ return /RESERVA ESPECIAL/.test(m); })) {} else return null; } else c.push(inList('MODALIDAD', F.mod)); }
+    if (F.etapa.length){ if (!has.ETAPA) return null; c.push(inList('ETAPA', F.etapa)); }
+    if (F.estTit.length && (ly.key === 'tit' || ly.key === 'sub')) c.push(inList('ESTADO', F.estTit));
+    if (F.estSol.length && ly.key === 'sol') c.push(inList('ESTADO', F.estSol));
+    if ((F.estTit.length || F.estSol.length) && ly.key === 'are') return null;
+    if (F.estTit.length && !F.estSol.length && ly.key === 'sol') return null;
+    if (F.estSol.length && !F.estTit.length && (ly.key === 'tit' || ly.key === 'sub')) return null;
+    var mins = []; F.min.forEach(function(n){ var m = MINERALES.find(function(x){ return x[0] === n; }); if (m) m[1].forEach(function(p){ mins.push("UPPER(MINERALES) LIKE '" + p + "'"); }); });
+    if (F.minTxt.trim()) mins.push("UPPER(MINERALES) LIKE '%" + sq(up(F.minTxt)) + "%'");
+    if (mins.length) c.push(or(mins));
+    if (F.fDesde) c.push(ly.fecha + ' >= ' + D(F.fDesde));
+    if (F.fHasta) c.push(ly.fecha + ' < ' + D((function(){ var d = new Date(F.fHasta + 'T00:00:00'); d.setDate(d.getDate() + 1); return isoD(d); })()));
+    if (F.vence){ if (!has.FECHA_TERMINACION) return null; var hoy = new Date(), lim = new Date(); lim.setMonth(lim.getMonth() + (+F.vence)); c.push('FECHA_TERMINACION >= ' + D(isoD(hoy)) + ' AND FECHA_TERMINACION <= ' + D(isoD(lim))); }
+    if (F.haMin !== '' || F.haMax !== ''){ if (!has.AREA_HA) return null; if (F.haMin !== '') c.push('AREA_HA >= ' + (+F.haMin)); if (F.haMax !== '') c.push('AREA_HA <= ' + (+F.haMax)); }
+    if (F.pto){ if (!has.PTO_PTI) return null; c.push(F.pto === 'pto' ? "PTO_PTI LIKE '%PTO%'" : F.pto === 'pti' ? "PTO_PTI LIKE '%PTI%'" : "(PTO_PTI IS NULL OR PTO_PTI = ' ' OR PTO_PTI = '')"); }
+    if (F.amb){ if (!has.INSTRUMENTO_AMBIENTAL) return null; c.push("INSTRUMENTO_AMBIENTAL = '" + (F.amb === 'si' ? 'Y' : 'N') + "'"); }
+    return c.length ? c.join(' AND ') : '1=1';
+  }
+  function applyMap(){
+    if (!active()) window.ANM_FILTER = null;
+    else { var defs = {}; LY.forEach(function(ly){ var w = whereFor(ly); defs[ly.id] = w === null ? '1=0' : w; }); window.ANM_FILTER = { layerDefs:defs }; }
+    (window.__ANM_LAYERS || []).forEach(function(l){ try { if (l._map) l._update(); } catch(e){} });
+    banner();
+  }
+
+  // ---------- empresa / NIT: sugerencias en vivo ----------
+  var sugT = 0, sugSeq = 0;
+  async function suggest(text){
+    var t = up(text), my = ++sugSeq, box = $('aeSug');
+    if (t.length < 3){ box.innerHTML = t ? '<div class="ae-hint">Escriba al menos 3 letras…</div>' : ''; return; }
+    box.innerHTML = '<div class="ae-hint">Buscando en la ANM…</div>';
+    var isNit = /^\d[\d.\- ]{4,}$/.test(t), found = {}, errs = 0;
+    await Promise.all(LY.map(function(ly){
+      var where = isNit ? "NUMERO_IDENTIFICACION LIKE '%" + sq(t.replace(/\D/g, '')) + "%'" : 'UPPER(' + ly.nom + ") LIKE '%" + sq(t) + "%'";
+      return q(ly.id, { where:where, outFields:ly.nom + (isNit ? ',NUMERO_IDENTIFICACION' : ''), returnDistinctValues:'true', returnGeometry:'false', resultRecordCount:200 })
+        .then(function(d){ (d.features || []).forEach(function(ft){ var v = ft.attributes[ly.nom]; if (!v) return;
+          String(v).split(/\s*,\s*(?=[A-ZÁÉÍÓÚÑ0-9"(])/).map(upRaw).filter(Boolean).forEach(function(pn){ if (!isNit && up(pn).indexOf(t) < 0) return; found[pn] = found[pn] || { n:pn, ly:{} }; found[pn].ly[ly.name] = 1; if (isNit && ft.attributes.NUMERO_IDENTIFICACION) found[pn].nit = ft.attributes.NUMERO_IDENTIFICACION; }); }); })
+        .catch(function(){ errs++; });
+    }));
+    if (my !== sugSeq) return;
+    var list = Object.keys(found).map(function(k){ return found[k]; }).sort(function(a, b){ var ai = up(a.n).indexOf(t), bi = up(b.n).indexOf(t); return (ai === 0 ? 0 : 1) - (bi === 0 ? 0 : 1) || a.n.length - b.n.length || a.n.localeCompare(b.n); }).slice(0, 40);
+    var html = isNit ? '<div class="ae-opt ae-cont" data-k="nit" data-v="' + esc(t) + '">🔎 Todo lo del NIT/CC <b>' + esc(t) + '</b></div>' : '<div class="ae-opt ae-cont" data-k="contiene" data-v="' + esc(t) + '">🔎 Todo lo que <b>contenga</b> “' + esc(t) + '”</div>';
+    html += list.map(function(x){ return '<div class="ae-opt" data-k="exacto" data-v="' + esc(x.n) + '"><b>' + hl(up(x.n), t) + '</b><small>' + Object.keys(x.ly).join(' · ') + (x.nit ? ' · NIT ' + esc(x.nit) : '') + '</small></div>'; }).join('');
+    if (!list.length) html += '<div class="ae-hint">' + (errs === LY.length ? '⚠ No se pudo consultar la ANM (revise internet).' : 'Sin coincidencias.') + '</div>';
+    box.innerHTML = html;
+    box.querySelectorAll('.ae-opt').forEach(function(o){ o.onclick = function(){ addSel(o.dataset.k, o.dataset.v); }; });
+  }
+  function hl(n, t){ var i = n.indexOf(t); return i < 0 ? esc(n) : esc(n.slice(0, i)) + '<mark>' + esc(n.slice(i, i + t.length)) + '</mark>' + esc(n.slice(i + t.length)); }
+  function addSel(kind, v){ v = kind === 'exacto' ? upRaw(v) : up(v); if (!v) return; if (!F.sel.some(function(s){ return s.kind === kind && s.v === v; })) F.sel.push({ kind:kind, v:v }); $('aeIn').value = ''; $('aeSug').innerHTML = ''; changed(); }
+
+  // ---------- resultados + resaltado ----------
+  var RES = [], HL = new Map(), resSeq = 0, info = '';
+  function hlGroup(m){ if (!HL.has(m)){ if (!m.getPane('aePane')){ var p = m.createPane('aePane'); p.style.zIndex = 440; } HL.set(m, L.featureGroup().addTo(m)); } return HL.get(m); }
+  function clearHL(){ mapsAll().forEach(function(m){ hlGroup(m).clearLayers(); }); }
+  function envelope(){ var m = mapsAll()[0]; if (!m) return null; var b = m.getBounds(); return [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].map(function(v){ return v.toFixed(5); }).join(','); }
+  async function loadResults(fit){
+    var my = ++resSeq; RES = []; clearHL(); renderRes('loading');
+    if (!active()){ renderRes(); return; }
+    var errs = 0, trunc = [], hidden = [];
+    await Promise.all(LY.map(function(ly){
+      var w = whereFor(ly); if (w === null){ if (F.tipos[ly.key]) hidden.push(ly.name); return; }
+      var flds = [ly.cod, ly.nom, 'MINERALES', 'MUNICIPIOS', 'DEPARTAMENTOS', 'NUMERO_IDENTIFICACION', ly.fecha].concat(Object.keys(ly.has).filter(function(k){ return k !== 'PTO_PTI'; })).join(',');
+      var p = { where:w, outFields:flds, returnGeometry:'true', outSR:4326, maxAllowableOffset:0.0003, geometryPrecision:5 };
+      if (F.zona === 'vista'){ var e = envelope(); if (e){ p.geometry = e; p.geometryType = 'esriGeometryEnvelope'; p.inSR = 4326; p.spatialRel = 'esriSpatialRelIntersects'; } }
+      return q(ly.id, p).then(function(d){ if (d.error) throw new Error(d.error.message || 'error'); if (d.exceededTransferLimit) trunc.push(ly.name); (d.features || []).forEach(function(ft){ RES.push({ ly:ly, a:ft.attributes, g:ft.geometry }); }); }).catch(function(e){ console.warn('ANM', ly.name, e); errs++; });
+    }));
+    if (my !== resSeq) return;
+    info = { errs:errs, trunc:trunc, hidden:hidden };
+    drawHL(); renderRes();
+    if (fit && RES.length) fitAll();
+  }
+  function ringsLL(g){ return (g && g.rings ? g.rings : []).map(function(r){ return r.map(function(c){ return [c[1], c[0]]; }); }); }
+  function cod(r){ return r.a[r.ly.cod] || ''; }
+  function fdate(ms){ if (!ms) return ''; var d = new Date(ms); return two(d.getDate()) + '/' + two(d.getMonth() + 1) + '/' + d.getFullYear(); }
+  function popup(r){ var a = r.a; return '<b>' + esc(cod(r)) + '</b><br>' + esc(r.ly.name) + (a.ESTADO ? ' · ' + esc(a.ESTADO) : '') + (a.MODALIDAD ? '<br>' + esc(a.MODALIDAD) : '') + (a.ETAPA && a.ETAPA.trim() ? ' · ' + esc(a.ETAPA) : '') + '<br><b>' + esc(a[r.ly.nom] || '') + '</b>' + (a.NUMERO_IDENTIFICACION ? '<br>NIT/CC ' + esc(a.NUMERO_IDENTIFICACION) : '') + '<br>' + esc(a.MINERALES || '') + (a.AREA_HA ? ' · ' + (+a.AREA_HA).toFixed(1) + ' ha' : '') + '<br>' + esc([a.MUNICIPIOS, a.DEPARTAMENTOS].filter(Boolean).join(' – ')) + (a[r.ly.fecha] ? '<br>' + (r.ly.fecha === 'FECHA_DE_SOLICITUD' ? 'Radicada ' : 'Inscrita ') + fdate(a[r.ly.fecha]) : '') + (a.FECHA_TERMINACION ? ' · termina ' + fdate(a.FECHA_TERMINACION) : '') + (a.INSTRUMENTO_AMBIENTAL ? '<br>Instrumento ambiental: ' + (a.INSTRUMENTO_AMBIENTAL === 'Y' ? 'sí' : 'no') : ''); }
+  function drawHL(){ mapsAll().forEach(function(m){ var g = hlGroup(m); RES.forEach(function(r, i){ var rr = ringsLL(r.g); if (!rr.length) return; var pl = L.polygon(rr, { pane:'aePane', color:r.ly.color, weight:2.2, opacity:0.95, fillColor:r.ly.color, fillOpacity:0.12 }); pl.bindPopup(popup(r)); pl._aeIdx = i; pl.addTo(g); }); }); }
+  function boundsOf(list){ var b = null; list.forEach(function(r){ var rr = ringsLL(r.g); if (!rr.length) return; var bb = L.latLngBounds(rr[0]); rr.forEach(function(x){ bb.extend(L.latLngBounds(x)); }); b = b ? b.extend(bb) : bb; }); return b; }
+  function fitAll(){ var b = boundsOf(RES); if (b && b.isValid()) mapsAll().forEach(function(m){ m.fitBounds(b, { padding:[30, 30], maxZoom:15 }); }); }
+  function renderRes(state){
+    var box = $('aeRes'), tb = $('aeTabR'); if (!box) return;
+    if (tb) tb.textContent = 'Resultados' + (active() && state !== 'loading' ? ' (' + RES.length + ')' : '');
+    if (state === 'loading'){ box.innerHTML = '<div class="ae-hint">Consultando la ANM…</div>'; return; }
+    if (!active()){ box.innerHTML = '<div class="ae-hint">Sin filtros: el mapa muestra todos los títulos y solicitudes. Escoja criterios en la pestaña <b>Filtros</b>.</div>'; return; }
+    var by = {}; RES.forEach(function(r){ by[r.ly.name] = (by[r.ly.name] || 0) + 1; });
+    var ha = RES.reduce(function(s, r){ return s + (+r.a.AREA_HA || 0); }, 0);
+    var html = '<div class="ae-sum">' + LY.filter(function(l){ return by[l.name]; }).map(function(l){ return '<span><i style="background:' + l.color + '"></i>' + by[l.name] + ' ' + esc(l.name) + '</span>'; }).join('') + '</div>' +
+      '<div class="ae-sum2"><b>' + RES.length + '</b> expediente(s)' + (ha ? ' · <b>' + ha.toLocaleString('es-CO', { maximumFractionDigits:0 }) + '</b> ha' : '') + (RES.length ? ' <button class="ae-btn" id="aeFit">⛶ Ver todos</button><button class="ae-btn" id="aeCsv">⬇ Excel (CSV)</button>' : '') + '</div>' +
+      (info.hidden && info.hidden.length ? '<div class="ae-hint">ℹ No aplican a este filtro (no tienen ese dato): ' + esc(info.hidden.join(', ')) + '.</div>' : '') +
+      (info.trunc && info.trunc.length ? '<div class="ae-hint warn">⚠ La ANM entrega máximo 1.000 por tipo: ' + esc(info.trunc.join(', ')) + ' quedó incompleto. Afine el filtro (ubicación, fechas…).</div>' : '') +
+      (info.errs ? '<div class="ae-hint warn">⚠ ' + info.errs + ' consulta(s) a la ANM fallaron (revise internet).</div>' : '') +
+      (RES.length ? '<div class="ae-list">' + RES.map(function(r, i){ var a = r.a; return '<div class="ae-it" data-i="' + i + '"><i style="background:' + r.ly.color + '"></i><div><b>' + esc(cod(r)) + '</b> <small>' + esc(r.ly.name) + (a.ESTADO ? ' · ' + esc(a.ESTADO) : '') + '</small><br><span>' + esc(a[r.ly.nom] || '') + '</span><br><small>' + esc([a.MODALIDAD, a.MINERALES, a.AREA_HA ? (+a.AREA_HA).toFixed(1) + ' ha' : '', a.MUNICIPIOS, fdate(a[r.ly.fecha])].filter(Boolean).join(' · ')) + '</small></div></div>'; }).join('') + '</div>' : '<div class="ae-hint">Ningún título ni solicitud cumple todos los criterios.</div>');
+    box.innerHTML = html;
+    if ($('aeFit')) $('aeFit').onclick = fitAll; if ($('aeCsv')) $('aeCsv').onclick = csv;
+    box.querySelectorAll('.ae-it').forEach(function(it){ it.onclick = function(){ var r = RES[+it.dataset.i], b = boundsOf([r]); if (!b) return; mapsAll().forEach(function(m){ m.fitBounds(b, { padding:[40, 40], maxZoom:16 }); }); hlGroup(mapsAll()[0]).eachLayer(function(l){ if (l._aeIdx === +it.dataset.i) setTimeout(function(){ l.openPopup(); }, 350); }); box.querySelectorAll('.ae-it.on').forEach(function(x){ x.classList.remove('on'); }); it.classList.add('on'); }; });
+  }
+  function csv(){
+    var rows = [['expediente','tipo','estado','modalidad','etapa','titular_o_solicitante','nit_cc','minerales','area_ha','municipios','departamentos','fecha_inscripcion_o_radicacion','fecha_terminacion','instrumento_ambiental']].concat(RES.map(function(r){ var a = r.a; return [cod(r), r.ly.name, a.ESTADO || '', a.MODALIDAD || '', (a.ETAPA || '').trim(), a[r.ly.nom] || '', a.NUMERO_IDENTIFICACION || '', a.MINERALES || '', a.AREA_HA || '', a.MUNICIPIOS || '', a.DEPARTAMENTOS || '', fdate(a[r.ly.fecha]), fdate(a.FECHA_TERMINACION), a.INSTRUMENTO_AMBIENTAL === 'Y' ? 'SI' : a.INSTRUMENTO_AMBIENTAL === 'N' ? 'NO' : '']; }));
+    var t = '﻿' + rows.map(function(r){ return r.map(function(v){ v = String(v); return /[",;\n]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; }).join(';'); }).join('\r\n');
+    var a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([t], { type:'text/csv' })); a.download = 'ANM_filtro_' + isoD(new Date()) + '.csv'; a.click();
+  }
+
+  // ---------- aviso sobre los mapas ----------
+  function banner(){
+    var b = $('aeBanner'), n = nActive();
+    if (!active()){ if (b) b.remove(); return; }
+    if (!b){ b = el('div'); b.id = 'aeBanner'; document.body.appendChild(b); }
+    var txt = F.sel.length ? F.sel.map(function(s){ return s.kind === 'contiene' ? '…' + s.v + '…' : s.v; }).join(' + ') : '';
+    b.innerHTML = '🏢 Filtro ANM activo' + (txt ? ': <b>' + esc(txt) + '</b>' : '') + (n > (txt ? 1 : 0) ? ' <span class="ae-bn">' + n + ' criterio(s)</span>' : '') + ' <button id="aeBOpen">ver</button><button id="aeBX" title="Quitar todos los filtros">✕</button>';
+    $('aeBOpen').onclick = openPanel; $('aeBX').onclick = function(){ F = blank(); changed(true); };
+  }
+
+  // ---------- panel ----------
+  var CSS = `
+  #aePanel{position:fixed;right:14px;top:70px;width:430px;height:calc(100vh - 90px);max-height:860px;z-index:5500;background:#0d1117;border:1px solid #30363d;border-radius:10px;box-shadow:0 8px 30px rgba(0,0,0,.5);display:none;flex-direction:column;color:#e6edf3;font:13px/1.35 "Segoe UI",Calibri,Arial,sans-serif}
+  #aePanel.open{display:flex}#aePanel.min{height:auto}#aePanel.min .ae-body,#aePanel.min .ae-tabs{display:none}
+  .ae-hd{display:flex;align-items:center;gap:8px;padding:8px 10px;background:#161b22;border-bottom:1px solid #30363d;border-radius:10px 10px 0 0;cursor:move}
+  .ae-hd b{flex:1;font-size:14px}.ae-hd button{background:none;border:0;color:#c9d1d9;cursor:pointer;font-size:15px}
+  .ae-tabs{display:flex;border-bottom:1px solid #30363d}.ae-tabs button{flex:1;background:none;border:0;color:#8b949e;padding:8px;cursor:pointer;font-size:13px;border-bottom:2px solid transparent}
+  .ae-tabs button.on{color:#fff;border-bottom-color:#e3b341;font-weight:600}
+  .ae-body{flex:1;min-height:0;overflow:auto;padding:8px 10px 10px}
+  .ae-sec{border:1px solid #30363d;border-radius:8px;margin-bottom:7px;background:#11161d}
+  .ae-sec>summary{cursor:pointer;padding:7px 10px;font-weight:600;list-style:none;display:flex;align-items:center;gap:6px}.ae-sec>summary::before{content:'▸';color:#8aa77f}.ae-sec[open]>summary::before{content:'▾'}
+  .ae-sec>summary .ae-n{margin-left:auto;background:#1f3b2c;border:1px solid #3fb950;color:#fff;border-radius:10px;font-size:11px;padding:0 7px;font-weight:400}
+  .ae-sec .ae-c{padding:2px 10px 10px}
+  .ae-body input[type=text],.ae-body input[type=number],.ae-body input[type=date],.ae-body select{width:100%;box-sizing:border-box;background:#0d1117;border:1px solid #3d444d;color:#fff;border-radius:6px;padding:6px 8px;font:inherit;font-size:12.5px}
+  .ae-body input:focus,.ae-body select:focus{outline:none;border-color:#e3b341}
+  .ae-body label.ae-l{display:block;font-size:11.5px;color:#8b949e;margin:6px 0 2px}
+  .ae-row{display:flex;gap:6px;align-items:flex-end}.ae-row>*{flex:1}
+  #aeSug,.ae-dd{max-height:220px;overflow:auto;border-radius:7px;margin-top:3px}#aeSug:empty,.ae-dd:empty{display:none}
+  .ae-opt{padding:6px 9px;border-bottom:1px solid #21262d;cursor:pointer;background:#161b22;display:flex;flex-direction:column}.ae-opt:hover{background:#1f3b2c}
+  .ae-opt small{color:#8b949e;font-size:11px}.ae-opt mark{background:#e3b34155;color:#fff;border-radius:2px}.ae-cont{color:#e3b341}
+  .ae-hint{font-size:12px;color:#8b949e;padding:4px 2px}.ae-hint.warn{color:#e3b341}
+  .ae-chips{display:flex;flex-wrap:wrap;gap:5px;margin-top:5px}.ae-chips:empty{display:none}
+  .ae-chip{background:#132016;border:1.5px solid #3fb950;border-radius:14px;padding:2px 4px 2px 10px;font-size:12px;display:flex;align-items:center;gap:4px}.ae-chip button{background:none;border:0;color:#ff7b72;cursor:pointer;font-size:12px}
+  .ae-ck{display:flex;flex-wrap:wrap;gap:5px}.ae-ck label{display:flex;align-items:center;gap:5px;border:1.5px solid #30363d;border-radius:14px;padding:3px 10px;cursor:pointer;font-size:12px;color:#c9d1d9;background:#0d1117}
+  .ae-ck label.on{border-color:#3fb950;background:#132016;color:#fff}.ae-ck input{display:none}.ae-ck label i{width:9px;height:9px;border-radius:2px;display:inline-block}
+  .ae-quick{display:flex;flex-wrap:wrap;gap:4px;margin-top:5px}.ae-quick button,.ae-btn{background:#21262d;border:1px solid #30363d;color:#e6edf3;border-radius:6px;padding:3px 8px;cursor:pointer;font-size:12px}
+  .ae-quick button:hover,.ae-btn:hover{border-color:#8b949e}
+  .ae-sum{display:flex;flex-wrap:wrap;gap:4px 10px;font-size:12px}.ae-sum i,.ae-it>i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:4px;flex:0 0 auto}
+  .ae-sum2{font-size:12.5px;margin:6px 0;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .ae-list{border-top:1px solid #30363d}
+  .ae-it{display:flex;gap:6px;align-items:flex-start;padding:6px 4px;border-bottom:1px solid #21262d;cursor:pointer;font-size:12px}.ae-it:hover,.ae-it.on{background:#161b22}.ae-it>i{margin-top:4px}.ae-it small{color:#8b949e}
+  .ae-ft{display:flex;gap:6px;padding:8px 10px;border-top:1px solid #30363d;background:#161b22;border-radius:0 0 10px 10px;align-items:center}
+  .ae-ft span{flex:1;font-size:12px;color:#8b949e}
+  .ae-clear{background:#3b1f1f;border:1px solid #ff7b72;color:#fff;border-radius:6px;padding:4px 10px;cursor:pointer;font-size:12px}
+  #aeBanner{position:fixed;left:50%;transform:translateX(-50%);bottom:14px;z-index:5400;background:#132016;border:1.5px solid #3fb950;color:#fff;border-radius:18px;padding:6px 8px 6px 14px;font:13px "Segoe UI",Arial;box-shadow:0 4px 18px rgba(0,0,0,.45);display:flex;align-items:center;gap:6px;max-width:80vw}
+  #aeBanner b{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:45vw}#aeBanner button{background:#21262d;border:1px solid #3d444d;color:#fff;border-radius:12px;cursor:pointer;padding:2px 9px}
+  .ae-bn{font-size:11.5px;color:#c9d1d9}
+  `;
+  var panel = null, tab = 'f';
+  function secOpen(k){ panel && panel.querySelector('[data-sec="' + k + '"]') && panel.querySelector('[data-sec="' + k + '"]').open; }
+  function ck(name, list, cur, colorFn){ return '<div class="ae-ck">' + list.map(function(v){ var on = cur.indexOf(v) >= 0; return '<label class="' + (on ? 'on' : '') + '"><input type="checkbox" data-ck="' + name + '" value="' + esc(v) + '"' + (on ? ' checked' : '') + '>' + (colorFn ? colorFn(v) : '') + esc(v) + '</label>'; }).join('') + '</div>'; }
+  function badge(n){ return n ? '<span class="ae-n">' + n + '</span>' : ''; }
+  var openSecs = { tipo:1, emp:1, ubi:1 };
+  function renderFilters(){
+    var b = $('aeBody'); if (!b) return;
+    b.querySelectorAll('details[data-sec]').forEach(function(d){ openSecs[d.dataset.sec] = d.open ? 1 : 0; });
+    var st = b.scrollTop;
+    function sec(k, title, n, inner){ return '<details class="ae-sec" data-sec="' + k + '"' + (openSecs[k] || n ? ' open' : '') + '><summary>' + title + badge(n) + '</summary><div class="ae-c">' + inner + '</div></details>'; }
+    var nT = ['tit','sol','sub','are'].filter(function(k){ return !F.tipos[k]; }).length;
+    b.innerHTML =
+      sec('tipo', '📂 Tipo de expediente', nT ? 4 - nT : 0, '<div class="ae-ck">' + LY.map(function(l){ var on = !!F.tipos[l.key]; return '<label class="' + (on ? 'on' : '') + '"><input type="checkbox" data-tipo="' + l.key + '"' + (on ? ' checked' : '') + '><i style="background:' + l.color + '"></i>' + esc(l.name) + '</label>'; }).join('') + '</div>') +
+      sec('emp', '🏢 Empresa / persona / NIT', F.sel.length, '<input id="aeIn" type="text" placeholder="Escriba la empresa o el NIT… (ej: mineros aluvial)" autocomplete="off"><div id="aeSug"></div><div class="ae-chips">' + F.sel.map(function(s, i){ return '<span class="ae-chip">' + (s.kind === 'contiene' ? 'contiene: ' : s.kind === 'nit' ? 'NIT: ' : '') + esc(s.v) + '<button data-rm="sel" data-i="' + i + '">✕</button></span>'; }).join('') + '</div>') +
+      sec('ubi', '📍 Ubicación', (F.zona !== 'todo' ? 1 : 0) + F.deps.length + F.muns.length,
+        '<div class="ae-ck">' + [['todo','Toda Colombia'],['br11','Jurisdicción BR11'],['vista','Solo lo que veo en el mapa']].map(function(z){ return '<label class="' + (F.zona === z[0] ? 'on' : '') + '"><input type="radio" name="aeZ" data-zona="' + z[0] + '"' + (F.zona === z[0] ? ' checked' : '') + '>' + z[1] + '</label>'; }).join('') + '</div>' +
+        (F.zona === 'vista' ? '<div class="ae-hint">Al mover el mapa pulse <b>↻ Actualizar</b> abajo.</div>' : F.zona === 'br11' ? '<div class="ae-hint">' + br11Muns().length + ' municipios de la jurisdicción (KMZ BR11).</div>' : '') +
+        '<label class="ae-l">Departamentos</label><input type="text" id="aeDepIn" placeholder="Escriba el departamento…" autocomplete="off"><div class="ae-dd" id="aeDepDD"></div><div class="ae-chips">' + F.deps.map(function(d, i){ return '<span class="ae-chip">' + esc(d) + '<button data-rm="deps" data-i="' + i + '">✕</button></span>'; }).join('') + '</div>' +
+        '<label class="ae-l">Municipios</label><input type="text" id="aeMunIn" placeholder="Escriba el municipio…" autocomplete="off"><div class="ae-dd" id="aeMunDD"></div><div class="ae-chips">' + F.muns.map(function(m, i){ return '<span class="ae-chip">' + esc(m.m) + ' <small style="color:#8b949e">(' + esc(m.d) + ')</small><button data-rm="muns" data-i="' + i + '">✕</button></span>'; }).join('') + '</div>') +
+      sec('mod', '📜 Modalidad', F.mod.length, ck('mod', MODALIDADES, F.mod)) +
+      sec('est', '⚙️ Etapa y estado', F.etapa.length + F.estTit.length + F.estSol.length,
+        '<label class="ae-l">Etapa (solo títulos)</label>' + ck('etapa', ETAPAS, F.etapa) +
+        '<label class="ae-l">Estado del título / subcontrato</label>' + ck('estTit', EST_TIT, F.estTit) +
+        '<label class="ae-l">Estado de la solicitud</label>' + ck('estSol', EST_SOL, F.estSol)) +
+      sec('min', '⛏️ Mineral', F.min.length + (F.minTxt.trim() ? 1 : 0), ck('min', MINERALES.map(function(m){ return m[0]; }), F.min) + '<label class="ae-l">Otro (contiene)</label><input type="text" id="aeMinTxt" value="' + esc(F.minTxt) + '" placeholder="ej: MANGANESO">') +
+      sec('fec', '📅 Fechas', (F.fDesde || F.fHasta ? 1 : 0) + (F.vence ? 1 : 0),
+        '<div class="ae-hint">Fecha de inscripción (títulos, subcontratos) o de radicación (solicitudes).</div><div class="ae-row"><div><label class="ae-l">Desde</label><input type="date" id="aeFD" value="' + esc(F.fDesde) + '"></div><div><label class="ae-l">Hasta</label><input type="date" id="aeFH" value="' + esc(F.fHasta) + '"></div></div>' +
+        '<div class="ae-quick">' + [['m1','Último mes'],['m6','Últimos 6 meses'],['y0','Este año'],['y1','Último año'],['x','Sin fecha']].map(function(x){ return '<button data-qf="' + x[0] + '">' + x[1] + '</button>'; }).join('') + '</div>' +
+        '<label class="ae-l">Vencen (fecha de terminación) en los próximos…</label><select id="aeVence">' + [['','— cualquiera —'],['3','3 meses'],['6','6 meses'],['12','12 meses'],['24','24 meses']].map(function(x){ return '<option value="' + x[0] + '"' + (String(F.vence) === x[0] ? ' selected' : '') + '>' + x[1] + '</option>'; }).join('') + '</select>') +
+      sec('area', '📐 Área (hectáreas)', F.haMin !== '' || F.haMax !== '' ? 1 : 0, '<div class="ae-row"><div><label class="ae-l">Mínimo</label><input type="number" min="0" id="aeHaMin" value="' + esc(F.haMin) + '"></div><div><label class="ae-l">Máximo</label><input type="number" min="0" id="aeHaMax" value="' + esc(F.haMax) + '"></div></div>') +
+      sec('amb', '🌿 PTO / PTI e instrumento ambiental (solo títulos)', (F.pto ? 1 : 0) + (F.amb ? 1 : 0),
+        '<label class="ae-l">Programa de trabajos</label><select id="aePto">' + [['','— cualquiera —'],['pto','Con PTO (obras)'],['pti','Con PTI (trabajos e inversiones)'],['no','Sin PTO ni PTI']].map(function(x){ return '<option value="' + x[0] + '"' + (F.pto === x[0] ? ' selected' : '') + '>' + x[1] + '</option>'; }).join('') + '</select>' +
+        '<label class="ae-l">Instrumento ambiental</label><select id="aeAmb">' + [['','— cualquiera —'],['si','Con instrumento ambiental'],['no','Sin instrumento ambiental']].map(function(x){ return '<option value="' + x[0] + '"' + (F.amb === x[0] ? ' selected' : '') + '>' + x[1] + '</option>'; }).join('') + '</select>');
+    b.scrollTop = st;
+    bindFilters();
+  }
+  var applyT = 0;
+  function changed(now){ renderFilters(); applyMap(); clearTimeout(applyT); applyT = setTimeout(function(){ loadResults(true); }, now ? 0 : 700); ensureLayerOn(); updFt(); }
+  function updFt(){ var s = $('aeFtTxt'); if (s) s.textContent = active() ? nActive() + ' criterio(s) activo(s)' : 'Sin filtros'; }
+  function bindFilters(){
+    var b = $('aeBody');
+    b.querySelectorAll('[data-tipo]').forEach(function(c){ c.onchange = function(){ F.tipos[c.dataset.tipo] = c.checked ? 1 : 0; changed(); }; });
+    b.querySelectorAll('[data-ck]').forEach(function(c){ c.onchange = function(){ var a = F[c.dataset.ck], i = a.indexOf(c.value); if (c.checked && i < 0) a.push(c.value); if (!c.checked && i >= 0) a.splice(i, 1); changed(); }; });
+    b.querySelectorAll('[data-rm]').forEach(function(x){ x.onclick = function(){ F[x.dataset.rm].splice(+x.dataset.i, 1); changed(); }; });
+    b.querySelectorAll('[data-zona]').forEach(function(r){ r.onchange = function(){ F.zona = r.dataset.zona; changed(); }; });
+    var inp = $('aeIn'); inp.addEventListener('input', function(){ var v = this.value; clearTimeout(sugT); sugT = setTimeout(function(){ suggest(v); }, 350); });
+    inp.addEventListener('keydown', function(e){ if (e.key === 'Enter'){ var v = up(this.value); if (v.length >= 3) addSel(/^\d[\d.\- ]{4,}$/.test(v) ? 'nit' : 'contiene', v); } if (e.key === 'Escape') $('aeSug').innerHTML = ''; });
+    // departamentos
+    var deps = ((window.__GEO_DEPT || {}).features || []).map(function(f){ return f.properties.d; }).sort();
+    ddBind('aeDepIn', 'aeDepDD', function(t){ return deps.filter(function(d){ return noAcc(d).indexOf(noAcc(t)) >= 0 && F.deps.indexOf(d) < 0; }).slice(0, 15).map(function(d){ return { label:d, val:d }; }); }, function(v){ F.deps.push(v); changed(); });
+    var muns = ((window.__GEO_MUNI || {}).features || []).map(function(f){ return { m:f.properties.m, d:f.properties.d }; });
+    ddBind('aeMunIn', 'aeMunDD', function(t){ var dsel = F.deps; return muns.filter(function(x){ return noAcc(x.m).indexOf(noAcc(t)) >= 0 && (!dsel.length || dsel.indexOf(x.d) >= 0) && !F.muns.some(function(y){ return y.m === x.m && y.d === x.d; }); }).sort(function(a, c){ return (noAcc(a.m).indexOf(noAcc(t)) === 0 ? 0 : 1) - (noAcc(c.m).indexOf(noAcc(t)) === 0 ? 0 : 1) || a.m.localeCompare(c.m); }).slice(0, 15).map(function(x){ return { label:x.m + ' <small style="color:#8b949e">(' + esc(x.d) + ')</small>', val:x }; }); }, function(v){ F.muns.push(v); changed(); });
+    $('aeMinTxt').onchange = function(){ F.minTxt = this.value; changed(); };
+    $('aeFD').onchange = function(){ F.fDesde = this.value; changed(); };
+    $('aeFH').onchange = function(){ F.fHasta = this.value; changed(); };
+    b.querySelectorAll('[data-qf]').forEach(function(x){ x.onclick = function(){ var h = new Date(), d = new Date(); F.fHasta = isoD(h);
+      if (x.dataset.qf === 'm1') d.setMonth(d.getMonth() - 1); else if (x.dataset.qf === 'm6') d.setMonth(d.getMonth() - 6); else if (x.dataset.qf === 'y0') d = new Date(h.getFullYear(), 0, 1); else if (x.dataset.qf === 'y1') d.setFullYear(d.getFullYear() - 1);
+      if (x.dataset.qf === 'x'){ F.fDesde = ''; F.fHasta = ''; } else F.fDesde = isoD(d); changed(); }; });
+    $('aeVence').onchange = function(){ F.vence = this.value; changed(); };
+    $('aeHaMin').onchange = function(){ F.haMin = this.value; changed(); };
+    $('aeHaMax').onchange = function(){ F.haMax = this.value; changed(); };
+    $('aePto').onchange = function(){ F.pto = this.value; changed(); };
+    $('aeAmb').onchange = function(){ F.amb = this.value; changed(); };
+  }
+  function ddBind(inId, ddId, list, pick){
+    var inp = $(inId), dd = $(ddId);
+    inp.addEventListener('input', function(){ var t = up(this.value); if (!t){ dd.innerHTML = ''; return; } var L2 = list(t); dd.innerHTML = L2.length ? L2.map(function(x, i){ return '<div class="ae-opt" data-i="' + i + '">' + (typeof x.label === 'string' && x.label.indexOf('<') >= 0 ? x.label : esc(x.label)) + '</div>'; }).join('') : '<div class="ae-hint">Sin coincidencias.</div>'; dd.querySelectorAll('.ae-opt').forEach(function(o){ o.onclick = function(){ pick(L2[+o.dataset.i].val); }; }); });
+    inp.addEventListener('keydown', function(e){ if (e.key === 'Enter'){ var f = dd.querySelector('.ae-opt'); if (f) f.click(); } if (e.key === 'Escape') dd.innerHTML = ''; });
+  }
+  function ensureLayerOn(){ if (!active()) return; var cb = document.querySelector('.toggles input[data-layer="anmTit"][data-map="anm"]'); if (cb && !cb.checked){ cb.checked = true; cb.dispatchEvent(new Event('change')); } }
+  function setTab(t){ tab = t; $('aeTabF').classList.toggle('on', t === 'f'); $('aeTabR').classList.toggle('on', t === 'r'); $('aeBody').style.display = t === 'f' ? '' : 'none'; $('aeRes').style.display = t === 'r' ? '' : 'none'; }
+  function openPanel(){
+    if (!panel){
+      var st = el('style'); st.textContent = CSS; document.head.appendChild(st);
+      panel = el('div'); panel.id = 'aePanel';
+      panel.innerHTML = '<div class="ae-hd" id="aeHd"><b>🏢 Filtro ANM · títulos y solicitudes</b><button id="aeMin" title="Minimizar">▁</button><button id="aeX" title="Cerrar (el filtro sigue activo)">✕</button></div>'+
+        '<div class="ae-tabs"><button id="aeTabF" class="on">Filtros</button><button id="aeTabR">Resultados</button></div>'+
+        '<div class="ae-body" id="aeBody"></div><div class="ae-body" id="aeRes" style="display:none"></div>'+
+        '<div class="ae-ft"><span id="aeFtTxt">Sin filtros</span><button class="ae-btn" id="aeUpd" title="Volver a consultar (por ejemplo, después de mover el mapa)">↻ Actualizar</button><button class="ae-clear" id="aeClr">Limpiar todo</button></div>';
+      document.body.appendChild(panel);
+      $('aeMin').onclick = function(){ panel.classList.toggle('min'); };
+      $('aeX').onclick = function(){ panel.classList.remove('open'); };
+      $('aeTabF').onclick = function(){ setTab('f'); }; $('aeTabR').onclick = function(){ setTab('r'); };
+      $('aeUpd').onclick = function(){ applyMap(); loadResults(false); setTab('r'); };
+      $('aeClr').onclick = function(){ F = blank(); changed(true); };
+      (function(){ var hd = $('aeHd'), dx = 0, dy = 0, on = false; hd.addEventListener('mousedown', function(e){ if (e.target.tagName === 'BUTTON') return; on = true; var r = panel.getBoundingClientRect(); dx = e.clientX - r.left; dy = e.clientY - r.top; e.preventDefault(); });
+        document.addEventListener('mousemove', function(e){ if (!on) return; panel.style.left = Math.max(0, e.clientX - dx) + 'px'; panel.style.top = Math.max(0, e.clientY - dy) + 'px'; panel.style.right = 'auto'; }); document.addEventListener('mouseup', function(){ on = false; }); })();
+      renderFilters(); renderRes(); updFt();
+    }
+    panel.classList.add('open'); panel.classList.remove('min'); setTimeout(function(){ var i = $('aeIn'); if (i && tab === 'f') i.focus(); }, 50);
+  }
+  window.ANM_EMP = { open:openPanel, select:function(n, kind){ openPanel(); addSel(kind || 'exacto', n); }, set:function(o){ Object.assign(F, o); changed(true); }, clear:function(){ F = blank(); changed(true); }, results:function(){ return RES; }, filter:function(){ return F; }, where:function(){ var o = {}; LY.forEach(function(l){ o[l.id] = whereFor(l); }); return o; } };
+
+  // ---------- botón en la barra ----------
+  var tries = 0;
+  (function add(){
+    if ($('aeTopBtn')) return;
+    var right = document.querySelector('.tb-right');
+    if (!right){ if (++tries < 40) return setTimeout(add, 250); var fb = el('button', '', '🏢 Filtro ANM'); fb.id = 'aeTopBtn'; fb.style.cssText = 'position:fixed;right:14px;bottom:60px;z-index:5000;background:#1f3b2c;color:#fff;border:0;border-radius:8px;padding:8px 12px;font-weight:600;cursor:pointer'; fb.onclick = openPanel; document.body.appendChild(fb); return; }
+    var b = el('button', 'tb-btn', '<span class="tb-i">🏢</span><span class="tb-l tb-l1">Filtro ANM</span>'); b.id = 'aeTopBtn'; b.type = 'button'; b.title = 'Filtrar títulos y solicitudes mineras por empresa, ubicación, modalidad, estado, mineral, fechas, área…'; b.onclick = openPanel;
+    right.insertBefore(b, right.firstChild);
+  })();
 })();
 
 </script>
