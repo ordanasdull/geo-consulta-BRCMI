@@ -7670,6 +7670,7 @@ window.__GEO_MUNI={"type":"FeatureCollection","features":[{"type":"Feature","pro
     try{ if(window.KMZ){ window.KMZ.visibleLayers().forEach(function(l){ leg.push({shape:'rect',color:String(l.color||'#888').replace('#',''),text:l.name+' ('+l.n+')'}); }); } }catch(e){}
     try{ if(window.AMPAROS){ window.AMPAROS.visibleLegend().forEach(function(l){ leg.push({shape:'ellipse',color:String(l.color||'#888').replace('#',''),text:l.name+' ('+l.n+')'}); }); } }catch(e){}
     try{ if(window.ANNOT){ var nObj=window.ANNOT.count('obj'); if(nObj) leg.unshift({shape:'diamond',color:'C00000',text:'Objetivo OBJ ('+nObj+')'}); } }catch(e){}
+    try{ if(window.ANM_EMP && window.ANM_EMP.legend) window.ANM_EMP.legend().forEach(function(l){ leg.unshift(l); }); }catch(e){}
     if(ctx.measures.length) leg.push({shape:'line',color:'F2C230',text:'Mediciones ('+ctx.measures.length+')'});
     if(!leg.length) leg.push({shape:'none',text:'Según capas visibles en el mapa'});
     leg=leg.slice(0,8);
@@ -7811,12 +7812,14 @@ window.__GEO_MUNI={"type":"FeatureCollection","features":[{"type":"Feature","pro
     var restore= api? api.prepareCapture() : function(){};
     var opt={useCORS:true,backgroundColor:'#0b0f14',scale:2,logging:false,
       ignoreElements:function(el){ return el.classList && (el.classList.contains('map-ctrls')||el.classList.contains('leaflet-control-zoom')||el.classList.contains('measure-delete-btn')||el.classList.contains('no-capture')); }};
-    var canvas=null, data=null, partial=false;
+    var canvas=null, data=null, partial=false, preR=null;
+    // capas externas (ANM con filtro) se convierten antes en imagen local para que salgan en la captura
+    try{ if(window.__capPre) preR=await window.__capPre(); }catch(e){ console.warn(e); }
     try{
       canvas=await html2canvas(grid,Object.assign({allowTaint:true},opt));
       try{ data=canvas.toDataURL('image/jpeg',0.9); }catch(e){ data=null; }
       if(!data){ partial=true; canvas=await html2canvas(grid,Object.assign({allowTaint:false},opt)); }
-    } finally { restore(); }
+    } finally { restore(); try{ if(preR) preR(); }catch(e){} }
     // Rosa de los vientos en la esquina inferior derecha
     var n=await northPNG();
     var out=document.createElement('canvas'); out.width=canvas.width; out.height=canvas.height;
@@ -8060,6 +8063,8 @@ window.__GEO_MUNI={"type":"FeatureCollection","features":[{"type":"Feature","pro
       slides.push(special('cover',{t:'cover',text:opts.title0.toUpperCase(),sub:sub}));
       slides.push(special('sep',{t:'sep',text:ctx.opsMode?'MAPA OPERACIONAL':'MAPA DE CONSULTA'}));
       slides.push(content(slideMap(ctx,img)));
+      // filtro ANM activo → lámina con el mapa del filtro, sus criterios y la tabla de expedientes
+      try{ if(window.ANM_EMP && window.ANM_EMP.reportSlides){ status('Preparando láminas del filtro ANM…'); (await window.ANM_EMP.reportSlides(ctx)).forEach(function(s){ slides.push(content(s)); }); } }catch(e){ console.warn('Filtro ANM en informe',e); }
       if(opts.stats && ctx.hasOps){ slides.push(special('sep',{t:'sep',text:'ESTADÍSTICAS Y OPERACIONES'})); slideStats(ctx).forEach(function(s){ slides.push(content(s)); }); }
       if(opts.detail){ var dc=slidesConsulta(ctx); if(dc.length){ dc.forEach(function(s){ slides.push(content(s)); }); } }
       if(opts.inst) slides.push(special('close'));
@@ -8100,7 +8105,7 @@ window.__GEO_MUNI={"type":"FeatureCollection","features":[{"type":"Feature","pro
   }
   function close(){ if(busy) return; var m=document.getElementById('rptModal'); if(m) m.classList.remove('open'); }
 
-  window.REPORT={open:open,TPL:TPL,LIBS:LIBS,loadScript:loadScript,measure:measure,wrapRuns:wrapRuns,run:run,_gather:gather,_slides:{map:slideMap,stats:slideStats,consulta:slidesConsulta},_render:{pdf:renderPDF,pptx:renderPPTX}};
+  window.REPORT={open:open,TPL:TPL,LIBS:LIBS,loadScript:loadScript,measure:measure,wrapRuns:wrapRuns,run:run,_gather:gather,_slides:{map:slideMap,stats:slideStats,consulta:slidesConsulta},_render:{pdf:renderPDF,pptx:renderPPTX},_h:{titleOps:titleOps,panel:panel,kpiBox:kpiBox,fitParas:fitParas,paraHeight:paraHeight,C:{RED:RED,DARK:DARK,AXIS:AXIS,BORDER:BORDER,GREEN:GREEN}}};
 })();
 </script>
 <script>
@@ -10423,7 +10428,9 @@ window.__FAC_TPL="UEsDBBQABgAIAAAAIQA6/Gj8zQEAAJcIAAATAAgCW0NvbnRlbnRfVHlwZXNdLn
   function hlGroup(m){ if (!HL.has(m)){ if (!m.getPane('aePane')){ var p = m.createPane('aePane'); p.style.zIndex = 440; } HL.set(m, L.featureGroup().addTo(m)); } return HL.get(m); }
   function clearHL(){ mapsAll().forEach(function(m){ hlGroup(m).clearLayers(); }); }
   function envelope(){ var m = mapsAll()[0]; if (!m) return null; var b = m.getBounds(); return [b.getWest(), b.getSouth(), b.getEast(), b.getNorth()].map(function(v){ return v.toFixed(5); }).join(','); }
-  async function loadResults(fit){
+  var loadP = null, pendingLoad = false;
+  function loadResults(fit){ pendingLoad = false; loadP = _loadResults(fit); return loadP; }
+  async function _loadResults(fit){
     var my = ++resSeq; RES = []; clearHL(); renderRes('loading');
     if (!active()){ renderRes(); return; }
     var errs = 0, trunc = [], hidden = [];
@@ -10554,7 +10561,7 @@ window.__FAC_TPL="UEsDBBQABgAIAAAAIQA6/Gj8zQEAAJcIAAATAAgCW0NvbnRlbnRfVHlwZXNdLn
     bindFilters();
   }
   var applyT = 0;
-  function changed(now){ renderFilters(); applyMap(); clearTimeout(applyT); applyT = setTimeout(function(){ loadResults(true); }, now ? 0 : 700); ensureLayerOn(); updFt(); }
+  function changed(now){ renderFilters(); applyMap(); clearTimeout(applyT); pendingLoad = true; applyT = setTimeout(function(){ loadResults(true); }, now ? 0 : 700); ensureLayerOn(); updFt(); }
   function updFt(){ var s = $('aeFtTxt'); if (s) s.textContent = active() ? nActive() + ' criterio(s) activo(s)' : 'Sin filtros'; }
   function bindFilters(){
     var b = $('aeBody');
@@ -10608,7 +10615,131 @@ window.__FAC_TPL="UEsDBBQABgAIAAAAIQA6/Gj8zQEAAJcIAAATAAgCW0NvbnRlbnRfVHlwZXNdLn
     }
     panel.classList.add('open'); panel.classList.remove('min'); setTimeout(function(){ var i = $('aeIn'); if (i && tab === 'f') i.focus(); }, 50);
   }
-  window.ANM_EMP = { open:openPanel, select:function(n, kind){ openPanel(); addSel(kind || 'exacto', n); }, set:function(o){ Object.assign(F, o); changed(true); }, clear:function(){ F = blank(); changed(true); }, results:function(){ return RES; }, filter:function(){ return F; }, where:function(){ var o = {}; LY.forEach(function(l){ o[l.id] = whereFor(l); }); return o; } };
+  // ================= INFORME (PowerPoint / PDF) =================
+  function fdIso(iso){ if (!iso) return ''; var p = iso.split('-'); return p[2] + '/' + p[1] + '/' + p[0]; }
+  function describe(){
+    var o = [];
+    var tip = LY.filter(function(l){ return F.tipos[l.key]; }).map(function(l){ return l.name; });
+    o.push(['Tipo de expediente', tip.length === LY.length ? 'Todos (títulos, solicitudes, subcontratos y ARE)' : (tip.join(', ') || 'Ninguno')]);
+    if (F.sel.length) o.push(['Empresa / persona / NIT', F.sel.map(function(x){ return x.kind === 'contiene' ? 'que contenga “' + x.v + '”' : x.kind === 'nit' ? 'NIT/CC ' + x.v : x.v; }).join('; ')]);
+    var ub = [];
+    if (F.zona === 'br11') ub.push('Jurisdicción BR11 (' + br11Muns().length + ' municipios)');
+    if (F.zona === 'vista') ub.push('Área visible en el mapa');
+    if (F.deps.length) ub.push('Depto: ' + F.deps.join(', '));
+    if (F.muns.length) ub.push('Municipio: ' + F.muns.map(function(m){ return m.m + ' (' + m.d + ')'; }).join(', '));
+    o.push(['Ubicación', ub.join(' · ') || 'Toda Colombia']);
+    if (F.mod.length) o.push(['Modalidad', F.mod.join('; ')]);
+    if (F.etapa.length) o.push(['Etapa', F.etapa.join(', ')]);
+    if (F.estTit.length) o.push(['Estado del título', F.estTit.join(', ')]);
+    if (F.estSol.length) o.push(['Estado de la solicitud', F.estSol.join(', ')]);
+    if (F.min.length || F.minTxt.trim()) o.push(['Mineral', F.min.concat(F.minTxt.trim() ? [up(F.minTxt)] : []).join(', ')]);
+    if (F.fDesde || F.fHasta) o.push(['Fecha inscripción / radicación', (F.fDesde ? 'desde ' + fdIso(F.fDesde) : '') + (F.fDesde && F.fHasta ? ' ' : '') + (F.fHasta ? 'hasta ' + fdIso(F.fHasta) : '')]);
+    if (F.vence) o.push(['Vencimiento', 'terminan en los próximos ' + F.vence + ' meses']);
+    if (F.haMin !== '' || F.haMax !== '') o.push(['Área', (F.haMin !== '' ? 'mín. ' + F.haMin + ' ha' : '') + (F.haMin !== '' && F.haMax !== '' ? ' · ' : '') + (F.haMax !== '' ? 'máx. ' + F.haMax + ' ha' : '')]);
+    if (F.pto) o.push(['PTO / PTI', { pto:'Con PTO', pti:'Con PTI', no:'Sin PTO ni PTI' }[F.pto]]);
+    if (F.amb) o.push(['Instrumento ambiental', F.amb === 'si' ? 'Con instrumento ambiental' : 'Sin instrumento ambiental']);
+    return o;
+  }
+  function legend(){
+    if (!active()) return [];
+    var by = {}; RES.forEach(function(r){ by[r.ly.key] = (by[r.ly.key] || 0) + 1; });
+    return LY.filter(function(l){ return by[l.key]; }).reverse().map(function(l){ return { shape:'rect', color:l.color.replace('#', ''), text:'ANM filtro · ' + l.name + ' (' + by[l.key] + ')' }; });
+  }
+  // Antes de capturar: las imágenes de la ANM (con filtro) se descargan y se ponen como imagen local
+  window.__capPre = async function(){
+    var undo = [];
+    await Promise.all((window.__ANM_LAYERS || []).map(function(l){
+      var img = l._img; if (!l._map || !img || !img.src || /^data:/.test(img.src)) return null;
+      var src = img.src;
+      return Promise.race([ fetch(src).then(function(r){ if (!r.ok) throw 0; return r.blob(); }).then(function(b){ return new Promise(function(res){ var fr = new FileReader(); fr.onload = function(){ res(fr.result); }; fr.onerror = function(){ res(null); }; fr.readAsDataURL(b); }); }), new Promise(function(r){ setTimeout(function(){ r(null); }, 15000); }) ])
+        .then(function(d){ if (!d) return; return new Promise(function(res){ img.onload = function(){ img.onload = null; res(); }; img.onerror = function(){ img.onerror = null; res(); }; img.src = d; undo.push(function(){ img.src = src; }); setTimeout(res, 3000); }); })
+        .catch(function(){});
+    }));
+    return function(){ undo.forEach(function(f){ try { f(); } catch(e){} }); };
+  };
+  // Mapa propio del filtro: imagen satelital (Esri) + polígonos filtrados numerados
+  function lon2x(lon, z){ return (lon + 180) / 360 * 256 * Math.pow(2, z); }
+  function lat2y(lat, z){ var r = lat * Math.PI / 180; return (1 - Math.log(Math.tan(r) + 1 / Math.cos(r)) / Math.PI) / 2 * 256 * Math.pow(2, z); }
+  function loadTile(url){ return new Promise(function(res){ var im = new Image(); im.crossOrigin = 'anonymous'; var t = setTimeout(function(){ res(null); }, 9000); im.onload = function(){ clearTimeout(t); res(im); }; im.onerror = function(){ clearTimeout(t); res(null); }; im.src = url; }); }
+  async function filterMapImage(list, W, H){
+    var b = boundsOf(list), m = mapsAll()[0];
+    if (!b || !b.isValid()){ if (!m) return null; b = m.getBounds(); }
+    var w0 = b.getWest(), e0 = b.getEast(), s0 = b.getSouth(), n0 = b.getNorth();
+    var z = 17; while (z > 3 && ((lon2x(e0, z) - lon2x(w0, z)) > W * 0.86 || (lat2y(s0, z) - lat2y(n0, z)) > H * 0.86)) z--;
+    var cx = (lon2x(w0, z) + lon2x(e0, z)) / 2, cy = (lat2y(n0, z) + lat2y(s0, z)) / 2, ox = cx - W / 2, oy = cy - H / 2;
+    function draw(withTiles, tiles){
+      var c = document.createElement('canvas'); c.width = W; c.height = H; var g = c.getContext('2d');
+      g.fillStyle = '#dfe3d8'; g.fillRect(0, 0, W, H);
+      if (withTiles) tiles.forEach(function(t){ if (t.im) g.drawImage(t.im, t.x * 256 - ox, t.y * 256 - oy, 256, 256); });
+      g.lineJoin = 'round';
+      list.forEach(function(r){ ringsLL(r.g).forEach(function(ring){ g.beginPath(); ring.forEach(function(p, i){ var x = lon2x(p[1], z) - ox, y = lat2y(p[0], z) - oy; if (i) g.lineTo(x, y); else g.moveTo(x, y); }); g.closePath(); g.fillStyle = r.ly.color + '40'; g.fill(); g.strokeStyle = r.ly.color; g.lineWidth = 3; g.stroke(); }); });
+      if (list.length <= 80){
+        g.font = 'bold 22px Calibri, Arial, sans-serif'; g.textAlign = 'center'; g.textBaseline = 'middle';
+        list.forEach(function(r, i){ var bb = boundsOf([r]); if (!bb) return; var cc = bb.getCenter(), x = lon2x(cc.lng, z) - ox, y = lat2y(cc.lat, z) - oy, t = String(i + 1), tw = Math.max(30, g.measureText(t).width + 12);
+          g.fillStyle = r.ly.color; g.strokeStyle = '#ffffff'; g.lineWidth = 2; g.beginPath(); g.rect(x - tw / 2, y - 15, tw, 30); g.fill(); g.stroke(); g.fillStyle = r.ly.key === 'sol' ? '#1a1a1a' : '#ffffff'; g.fillText(t, x, y + 1); });
+      }
+      // escala y rosa
+      var mpp = 156543.03392 * Math.cos(((n0 + s0) / 2) * Math.PI / 180) / Math.pow(2, z), tgt = mpp * W * 0.18, pw = Math.pow(10, Math.floor(Math.log10(tgt))), km = [1, 2, 5, 10].map(function(k){ return k * pw; }).filter(function(v){ return v <= tgt; }).pop() || pw, px = km / mpp;
+      g.fillStyle = 'rgba(255,255,255,.85)'; g.fillRect(14, H - 44, px + 20, 32); g.fillStyle = '#111'; g.fillRect(24, H - 22, px, 5); g.font = 'bold 13px Arial'; g.textAlign = 'left'; g.textBaseline = 'alphabetic'; g.fillText(km >= 1000 ? (km / 1000) + ' km' : km + ' m', 24, H - 27);
+      g.save(); g.translate(W - 40, 46); g.fillStyle = 'rgba(255,255,255,.9)'; g.beginPath(); g.arc(0, 0, 28, 0, 7); g.fill(); g.fillStyle = '#9A0000'; g.beginPath(); g.moveTo(0, -22); g.lineTo(7, 4); g.lineTo(0, -2); g.lineTo(-7, 4); g.closePath(); g.fill(); g.fillStyle = '#222'; g.font = 'bold 12px Arial'; g.textAlign = 'center'; g.fillText('N', 0, 20); g.restore();
+      g.fillStyle = 'rgba(255,255,255,.8)'; g.font = '11px Arial'; g.textAlign = 'right'; var at = 'Imagen: Esri World Imagery · Datos: Agencia Nacional de Minería (' + fdIso(isoD(new Date())) + ')'; var aw = g.measureText(at).width; g.fillRect(W - aw - 14, H - 20, aw + 10, 16); g.fillStyle = '#222'; g.fillText(at, W - 9, H - 8);
+      return c.toDataURL('image/jpeg', 0.9);
+    }
+    var tiles = [], n = Math.pow(2, z);
+    for (var tx = Math.floor(ox / 256); tx <= Math.floor((ox + W) / 256); tx++) for (var ty = Math.max(0, Math.floor(oy / 256)); ty <= Math.min(n - 1, Math.floor((oy + H) / 256)); ty++) tiles.push({ x:tx, y:ty });
+    await Promise.all(tiles.map(function(t){ var xx = ((t.x % n) + n) % n; return loadTile('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/' + z + '/' + t.y + '/' + xx).then(function(im){ t.im = im; }); }));
+    try { return draw(true, tiles); } catch(e){ try { return draw(false, []); } catch(e2){ return null; } }
+  }
+  async function reportSlides(){
+    if (!active()) return [];
+    if (pendingLoad){ clearTimeout(applyT); loadResults(false); }
+    if (loadP) try { await loadP; } catch(e){}
+    var R = window.REPORT, H = R._h, run = R.run, C = H.C, slides = [];
+    var by = {}; RES.forEach(function(r){ by[r.ly.key] = (by[r.ly.key] || 0) + 1; });
+    var ha = RES.reduce(function(s2, r){ return s2 + (+r.a.AREA_HA || 0); }, 0);
+    var who = F.sel.length ? F.sel.map(function(x){ return x.v; }).join(' + ') : '';
+    // --- lámina 1: mapa del filtro + criterios ---
+    var ops = H.titleOps('Filtro ANM' + (who ? ' · ' + (who.length > 60 ? who.slice(0, 58) + '…' : who) : ' · títulos y solicitudes mineras'));
+    var bx = 0.45, by0 = 1.2, bw = 8.75, bh = 4.97;
+    var img = null; try { img = await filterMapImage(RES, 1750, Math.round(1750 * bh / bw)); } catch(e){ console.warn(e); }
+    if (img){ ops.push({ t:'image', data:img, x:bx, y:by0, w:bw, h:bh }); ops.push({ t:'rect', x:bx, y:by0, w:bw, h:bh, line:'7F7F7F', lw:0.75 }); }
+    else { ops.push({ t:'rect', x:bx, y:by0, w:bw, h:bh, fill:'F2F2F2', line:C.BORDER, lw:1 }); ops.push({ t:'text', x:bx, y:by0, w:bw, h:bh, valign:'middle', paras:[{ align:'center', runs:[run('No fue posible dibujar el mapa del filtro', 12, true, C.AXIS)] }] }); }
+    var px = 9.45, pw = 3.4;
+    H.kpiBox(ops, px, 1.2, String(RES.length), 'EXPEDIENTES'); H.kpiBox(ops, px + 1.75, 1.2, ha ? Math.round(ha).toLocaleString('es-CO') : '0', 'HECTÁREAS');
+    var y = 2.02, legs = LY.filter(function(l){ return by[l.key]; });
+    legs.forEach(function(l, i){ var ly = y + i * 0.23; ops.push({ t:'rect', x:px, y:ly + 0.03, w:0.16, h:0.16, fill:l.color.replace('#', ''), line:'FFFFFF', lw:1 }); ops.push({ t:'text', x:px + 0.24, y:ly, w:pw - 0.24, h:0.22, valign:'middle', paras:[{ runs:[run(by[l.key] + ' · ' + l.name, 9, true, C.DARK)] }] }); });
+    if (!legs.length) ops.push({ t:'text', x:px, y:y, w:pw, h:0.22, paras:[{ runs:[run('Ningún expediente cumple el filtro', 9, true, C.RED)] }] });
+    var cy = y + Math.max(1, legs.length) * 0.23 + 0.12, ch = 6.17 - cy;
+    H.panel(ops, px, cy, pw + 0.05, ch, 'FILTRO APLICADO');
+    var paras = describe().map(function(d){ return { after:3, runs:[run(d[0] + ': ', 8.5, true, C.RED), run(d[1], 8.5, false, C.DARK)] }; });
+    paras.push({ runs:[run('Fuente: ANM, servicio oficial geo.anm.gov.co · consulta ' + fdIso(isoD(new Date())) + (info && info.trunc && info.trunc.length ? ' · resultado parcial (máx. 1.000 por tipo)' : ''), 7, false, C.AXIS)] });
+    var sc = H.fitParas(paras, pw - 0.2, ch - 0.5, 0.55); paras.forEach(function(p){ p.runs.forEach(function(r){ r.size = Math.round(r.size * sc * 10) / 10; }); if (p.after) p.after = p.after * sc; });
+    ops.push({ t:'text', x:px + 0.12, y:cy + 0.44, w:pw - 0.2, h:ch - 0.5, paras:paras });
+    if (RES.length) ops.push({ t:'text', x:bx, y:6.22, w:bw, h:0.22, paras:[{ runs:[run('Los números del mapa corresponden a la tabla de expedientes de las láminas siguientes.', 8, false, C.AXIS)] }] });
+    slides.push(ops);
+    // --- láminas de tabla ---
+    if (!RES.length) return slides;
+    var cols = [['#', 0.4], ['Expediente', 1.0], ['Tipo / estado', 1.45], ['Titular / solicitante', 2.4], ['Modalidad · etapa', 1.75], ['Minerales', 1.55], ['Área ha', 0.65], ['Municipio(s)', 1.55], ['Fecha', 0.75], ['Termina', 0.75]];
+    var tw = cols.reduce(function(s2, c){ return s2 + c[1]; }, 0), k = 11.85 / tw; cols.forEach(function(c){ c[1] *= k; });
+    function cut(t, n2){ t = String(t || ''); return t.length > n2 ? t.slice(0, n2 - 1) + '…' : t; }
+    var FS = 7.5, lh = FS * 1.2 / 72, pad = 0.08;
+    function rowH(cells, bold){ var h = 0; cells.forEach(function(t, i){ h = Math.max(h, R.wrapRuns([run(t, FS, bold)], cols[i][1] - 0.08, 1, R.measure).length * lh); }); return h + pad; }
+    var MAXR = 400, list = RES.slice(0, MAXR);
+    var rows = list.map(function(r, i){ var a = r.a; return { numFill:r.ly.color.replace('#', ''), numColor:r.ly.key === 'sol' ? '1A1A1A' : 'FFFFFF', estColor:'404040',
+      cells:[String(i + 1), String(cod(r)), r.ly.name + (a.ESTADO ? ' · ' + a.ESTADO : ''), cut(a[r.ly.nom], 90), cut([a.MODALIDAD, (a.ETAPA || '').trim()].filter(Boolean).join(' · ') || '—', 70), cut(a.MINERALES || '—', 60), a.AREA_HA ? (+a.AREA_HA).toFixed(1) : '—', cut([a.MUNICIPIOS, a.DEPARTAMENTOS].filter(Boolean).join(' – '), 70), fdate(a[r.ly.fecha]) || '—', fdate(a.FECHA_TERMINACION) || '—'] }; });
+    var head = cols.map(function(c){ return c[0].toUpperCase(); }), headH = rowH(head, true), chunks = [], cur = [], used = headH, MAXH = 4.85;
+    rows.forEach(function(r){ r.h = rowH(r.cells, false); if (used + r.h > MAXH && cur.length){ chunks.push(cur); cur = []; used = headH; } cur.push(r); used += r.h; });
+    if (cur.length) chunks.push(cur);
+    chunks.forEach(function(ch2, si){
+      var o2 = H.titleOps('Expedientes del filtro ANM' + (chunks.length > 1 ? ' (' + (si + 1) + '/' + chunks.length + ')' : ''));
+      o2.push({ t:'table', x:0.75, y:1.3, cols:cols, head:head, headH:headH, rows:ch2, fs:FS });
+      if (si === chunks.length - 1 && RES.length > MAXR) o2.push({ t:'text', x:0.75, y:6.45, w:11.8, h:0.22, paras:[{ runs:[run('Se muestran los primeros ' + MAXR + ' de ' + RES.length + ' expedientes; el listado completo se descarga en Excel (CSV) desde el panel Filtro ANM.', 8, true, C.RED)] }] });
+      slides.push(o2);
+    });
+    return slides;
+  }
+
+  window.ANM_EMP = { open:openPanel, select:function(n, kind){ openPanel(); addSel(kind || 'exacto', n); }, set:function(o){ Object.assign(F, o); changed(true); }, clear:function(){ F = blank(); changed(true); }, results:function(){ return RES; }, legend:legend, describe:describe, reportSlides:reportSlides, filter:function(){ return F; }, where:function(){ var o = {}; LY.forEach(function(l){ o[l.id] = whereFor(l); }); return o; } };
 
   // ---------- botón en la barra ----------
   var tries = 0;
